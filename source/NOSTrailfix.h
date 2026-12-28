@@ -277,6 +277,11 @@ namespace NOSTrailFix {
             return;
         }
 
+        // Skip NOS trail rendering in Rear-View Mirror (eView ID 3)
+        if (pView && *reinterpret_cast<const int*>(reinterpret_cast<uintptr_t>(pView) + 4) == 3) {
+            return;
+        }
+
         // When NOSFlareTrailPauseFix = 0, do not render trail flares while paused
         if (!s_PauseFix && (*reinterpret_cast<uint32_t*>(ADDR_PAUSE_REQUEST) != 0)) {
             return;
