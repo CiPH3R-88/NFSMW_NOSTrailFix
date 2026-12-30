@@ -14,7 +14,7 @@ namespace NOSTrailFix {
     constexpr uintptr_t ADDR_FLARE_DIV = 0x00903694; // Global FlareDiv (default 8)
     constexpr uintptr_t ADDR_NOS_TRAIL_LENGTH = 0x00745038; // 8 bytes: EB 06 8D 9B 00 00 00 00
     constexpr uintptr_t ADDR_NOS_TRAIL_CALL = 0x007450E8; // call CarRenderInfo::RenderFlaresOnCar
-    constexpr uintptr_t ADDR_RENDER_LIGHT_FLARE_CALL = 0x00743235; // call eRenderLightFlare inside CarRenderInfo::RenderFlaresOnCar
+    constexpr uintptr_t ADDR_RENDER_LIGHT_FLARE_FUNC = 0x00505380; // eRenderLightFlare entry point
 
     // Pause Fix addresses (VehicleRenderConn::RenderFlares & FEManager::mPauseRequest)
     inline const uintptr_t ADDR_PAUSE_REQUEST = 0x0091CAE4; // FEManager::mPauseRequest
@@ -68,6 +68,10 @@ namespace NOSTrailFix {
     // Code-level master toggle: set to false to completely disable the fade-out feature
     inline constexpr bool kEnableNOSTrailFadeOut = true;
     inline float s_NOSTrailFadePercent = 40.0f;
+    inline int   s_NOSTrailCount = 8;
+    inline int   s_OrigFlareDiv = 8;
+    inline float s_NOSFlareBrightness = 0.5f;
+    inline bool  s_InNOSTrailPass = false;
     inline float s_ActiveTrailFade = 1.0f;
     inline bVector3 s_CarPos = { 0.0f, 0.0f, 0.0f };
     inline bVector3 s_TotalTrailDir = { 0.0f, 0.0f, 0.0f };
@@ -104,6 +108,11 @@ namespace NOSTrailFix {
 
         uintptr_t carBase = reinterpret_cast<uintptr_t>(carRenderInfo);
         uint32_t head = *reinterpret_cast<uint32_t*>(carBase + 0x1280);
+
+        // Enforce custom NOSTrailCount if enabled (> 0), overriding Extra Options NosTrailRepeatCount
+        if (s_NOSTrailCount > 0 && *reinterpret_cast<int32_t*>(ADDR_FLARE_DIV) != s_NOSTrailCount) {
+            MemoryTools::Write<uint32_t>(ADDR_FLARE_DIV, static_cast<uint32_t>(s_NOSTrailCount));
+        }
 
         // 1. Car's exact current 3D world position from caller's stack frame (v37 at [caller_esp + 0x20])
         bVector3* pCarPos = reinterpret_cast<bVector3*>(reinterpret_cast<char*>(callerEsp) + 0x20);
@@ -247,14 +256,13 @@ namespace NOSTrailFix {
         int ColourOverRide,
         float sizescale
     ) {
-        if (s_ActiveTrailFade < 1.0f) {
-            if (s_ActiveTrailFade <= 0.02f) {
-                return 0; // Skip drawing tip sprite completely
+        if (s_InNOSTrailPass) {
+            const float brightnessMult = (s_NOSFlareBrightness / 0.5f) * s_ActiveTrailFade;
+            if (brightnessMult <= 0.02f) {
+                return 0; // Skip drawing invisible/tip sprite completely
             }
-            // Scale intensity and alpha smoothly from 100% solid down to 0% transparent.
-            // Leave sizescale completely untouched so the trail remains a 100% straight cylinder
-            // without converging to a needle point or blooming outward into a cone!
-            intensity_scale *= s_ActiveTrailFade;
+            // Scale intensity and alpha smoothly without touching sizescale.
+            intensity_scale *= brightnessMult;
         }
         return s_OrigRenderLightFlare(view, light_flare, local_world, intensity_scale, ReflexionAction, destinationType, ReflectionOverride, ColourOverRide, sizescale);
     }
@@ -359,9 +367,18 @@ namespace NOSTrailFix {
             pMatrixToUse = &adjustedMatrix;
         }
 
+        // Prevent braking from boosting NOS trail flare intensity (0.5 -> 1.0) or adding centre brakelight
+        uint32_t* pOnLights = reinterpret_cast<uint32_t*>(carBase + 0x1620);
+        uint32_t origOnLights = *pOnLights;
+        *pOnLights = origOnLights & ~0x38u;
+
         s_ActiveTrailFade = fade;
+        s_InNOSTrailPass = true;
         s_OrigRenderFlaresOnCar(thisCarRenderInfo, pView, pPosition, pMatrixToUse, flag1, flag2, flag3);
+        s_InNOSTrailPass = false;
         s_ActiveTrailFade = 1.0f;
+
+        *pOnLights = origOnLights;
 
         // Restore original flare flags so normal taillights remain directional
         for (int i = 0; i < count; ++i) {
@@ -405,14 +422,24 @@ namespace NOSTrailFix {
         }
     }
 
-    inline void Init(bool nosTrailEnabled, float trailLength = 0.0f, float positionScalar = 0.0f, bool pauseFix = false, bool highFpsFix = true, float activeHz = 60.0f, float fadePercent = 15.0f) {
-        // Toggle: 0x00744FB7 (31 C0 = xor eax, eax skips trail; 85 C0 = test eax, eax) - Verified from IDA
-        if (!nosTrailEnabled) {
-            MemoryTools::Write<uint16_t>(ADDR_NOS_TRAIL_TEST, 0xC031);
-            return;
-        }
+    inline bool  s_OrigBytesSaved = false;
+    inline uint8_t s_OrigTrailLengthBytes[8] = {};
+    inline uint8_t s_OrigHistoryBytes[6] = {};
+    inline uint8_t s_OrigSpeedCheckBytes[6] = {};
+    inline bool  s_TrailLengthHooked = false;
+    inline bool  s_PauseHooked = false;
 
-        MemoryTools::Write<uint16_t>(ADDR_NOS_TRAIL_TEST, 0xC085);
+    inline void SaveOriginalBytes() {
+        if (s_OrigBytesSaved) return;
+        std::memcpy(s_OrigTrailLengthBytes, reinterpret_cast<const void*>(ADDR_NOS_TRAIL_LENGTH), sizeof(s_OrigTrailLengthBytes));
+        std::memcpy(s_OrigHistoryBytes, reinterpret_cast<const void*>(ADDR_HISTORY_HOOK), sizeof(s_OrigHistoryBytes));
+        std::memcpy(s_OrigSpeedCheckBytes, reinterpret_cast<const void*>(ADDR_SPEED_CHECK_HOOK), sizeof(s_OrigSpeedCheckBytes));
+        s_OrigFlareDiv = *reinterpret_cast<const int32_t*>(ADDR_FLARE_DIV);
+        s_OrigBytesSaved = true;
+    }
+
+    inline void ApplyConfig(bool nosTrailEnabled, float trailLength = 0.0f, float positionScalar = 0.0f, bool pauseFix = false, bool highFpsFix = true, float activeHz = 60.0f, float fadePercent = 15.0f, int trailCount = 8, float flareBrightness = 0.5f) {
+        SaveOriginalBytes();
 
         s_NOSTrailLength = trailLength;
         s_NOSTrailPositionScalar = positionScalar;
@@ -420,15 +447,12 @@ namespace NOSTrailFix {
         s_PauseFix = pauseFix;
         s_ActiveHz = activeHz;
         s_NOSTrailFadePercent = fadePercent;
+        s_NOSFlareBrightness = flareBrightness;
 
-        // If high-FPS fix is active OR custom trail length is set:
-        // 1. Change outer loop count from 3 passes to 2 sequential passes (eliminates the triangle chord!)
-        // 2. Double FlareDiv from 8 to 16 so both segments have 16 sprites (full-length intense glow)
-        // 3. Hook at 0x00745038 to calculate the seamless backward segments
-        if (s_NOSTrailFixForHighFPS || s_NOSTrailLength > 0.0f || (kEnableNOSTrailFadeOut && s_NOSTrailFadePercent > 0.0f)) {
-            MemoryTools::Write<uint8_t>(ADDR_LOOP_COUNT, 2);
-            MemoryTools::Write<uint32_t>(ADDR_FLARE_DIV, 16);
-            MemoryTools::MakeCALL(ADDR_NOS_TRAIL_LENGTH, reinterpret_cast<uintptr_t>(Hook_NOSTrailLength), 3);
+        // Toggle: 0x00744FB7 (31 C0 = xor eax, eax skips trail; 85 C0 = test eax, eax) - Verified from IDA
+        if (!nosTrailEnabled) {
+            MemoryTools::Write<uint16_t>(ADDR_NOS_TRAIL_TEST, 0xC031);
+            return;
         }
 
         // Hook RenderFlaresOnCar at 0x007450E8:
@@ -441,18 +465,64 @@ namespace NOSTrailFix {
             MemoryTools::MakeCALL(ADDR_NOS_TRAIL_CALL, reinterpret_cast<uintptr_t>(Hook_RenderFlaresOnCar));
         }
 
-        // Hook eRenderLightFlare call inside CarRenderInfo::RenderFlaresOnCar (0x00743235):
-        // Dynamically scales intensity_scale for smooth fade-out gradient
+        // Hook eRenderLightFlare (0x00505380) directly via a 6-byte trampoline instead of 0x00743235.
+        // This avoids conflicting with mods like NFSMWUnlimiter while catching both vanilla and Unlimiter calls.
         if (!s_OrigRenderLightFlare) {
-            s_OrigRenderLightFlare = reinterpret_cast<PFN_eRenderLightFlare>(MemoryTools::GetCallTarget(ADDR_RENDER_LIGHT_FLARE_CALL));
-            MemoryTools::MakeCALL(ADDR_RENDER_LIGHT_FLARE_CALL, reinterpret_cast<uintptr_t>(Hook_eRenderLightFlare));
+            constexpr size_t kPrologueSize = 6; // 55 8B EC 83 E4 F0 (push ebp; mov ebp, esp; and esp, -16)
+            uint8_t* trampoline = reinterpret_cast<uint8_t*>(
+                VirtualAlloc(nullptr, kPrologueSize + 5, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+            if (trampoline) {
+                std::memcpy(trampoline, reinterpret_cast<const void*>(ADDR_RENDER_LIGHT_FLARE_FUNC), kPrologueSize);
+                trampoline[kPrologueSize] = 0xE9; // jmp rel32 back to 0x00505386
+                intptr_t relBack = static_cast<intptr_t>(ADDR_RENDER_LIGHT_FLARE_FUNC + kPrologueSize) -
+                    static_cast<intptr_t>(reinterpret_cast<uintptr_t>(trampoline + kPrologueSize + 5));
+                std::memcpy(trampoline + kPrologueSize + 1, &relBack, sizeof(int32_t));
+
+                s_OrigRenderLightFlare = reinterpret_cast<PFN_eRenderLightFlare>(trampoline);
+                MemoryTools::MakeJMP(ADDR_RENDER_LIGHT_FLARE_FUNC, reinterpret_cast<uintptr_t>(Hook_eRenderLightFlare), 1);
+            }
+        }
+
+        // If high-FPS fix is active OR custom trail length is set:
+        // 1. Change outer loop count from 3 passes to 2 sequential passes (eliminates the triangle chord!)
+        // 2. Apply custom NOSTrailCount (> 0) or leave FlareDiv untouched (0 = Off, uses game default / Extra Options)
+        // 3. Hook at 0x00745038 to calculate the seamless backward segments
+        const bool needLengthHook = (s_NOSTrailFixForHighFPS || s_NOSTrailLength > 0.0f || (kEnableNOSTrailFadeOut && s_NOSTrailFadePercent > 0.0f));
+        const int prevTrailCount = s_NOSTrailCount;
+        s_NOSTrailCount = trailCount;
+
+        if (needLengthHook && !s_TrailLengthHooked) {
+            MemoryTools::Write<uint8_t>(ADDR_LOOP_COUNT, 2);
+            MemoryTools::MakeCALL(ADDR_NOS_TRAIL_LENGTH, reinterpret_cast<uintptr_t>(Hook_NOSTrailLength), 3);
+            s_TrailLengthHooked = true;
+        } else if (!needLengthHook && s_TrailLengthHooked) {
+            MemoryTools::Write<uint8_t>(ADDR_LOOP_COUNT, 3);
+            MemoryTools::WriteBytes(ADDR_NOS_TRAIL_LENGTH, s_OrigTrailLengthBytes, sizeof(s_OrigTrailLengthBytes));
+            s_TrailLengthHooked = false;
+        }
+
+        if (s_NOSTrailCount > 0) {
+            MemoryTools::Write<uint32_t>(ADDR_FLARE_DIV, static_cast<uint32_t>(s_NOSTrailCount));
+        } else if (prevTrailCount > 0) {
+            MemoryTools::Write<uint32_t>(ADDR_FLARE_DIV, static_cast<uint32_t>(s_OrigFlareDiv));
         }
 
         // Pause Fix: Freeze history ring buffer and bypass speed check during pause
-        if (pauseFix) {
+        if (pauseFix && !s_PauseHooked) {
             MemoryTools::MakeJMP(ADDR_HISTORY_HOOK, reinterpret_cast<uintptr_t>(Hook_HistoryBufferPause), 1);
             MemoryTools::MakeJMP(ADDR_SPEED_CHECK_HOOK, reinterpret_cast<uintptr_t>(Hook_SpeedCheckPause), 1);
+            s_PauseHooked = true;
+        } else if (!pauseFix && s_PauseHooked) {
+            MemoryTools::WriteBytes(ADDR_HISTORY_HOOK, s_OrigHistoryBytes, sizeof(s_OrigHistoryBytes));
+            MemoryTools::WriteBytes(ADDR_SPEED_CHECK_HOOK, s_OrigSpeedCheckBytes, sizeof(s_OrigSpeedCheckBytes));
+            s_PauseHooked = false;
         }
+
+        MemoryTools::Write<uint16_t>(ADDR_NOS_TRAIL_TEST, 0xC085);
+    }
+
+    inline void Init(bool nosTrailEnabled, float trailLength = 0.0f, float positionScalar = 0.0f, bool pauseFix = false, bool highFpsFix = true, float activeHz = 60.0f, float fadePercent = 15.0f, int trailCount = 8, float flareBrightness = 0.5f) {
+        ApplyConfig(nosTrailEnabled, trailLength, positionScalar, pauseFix, highFpsFix, activeHz, fadePercent, trailCount, flareBrightness);
     }
 }
 
